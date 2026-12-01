@@ -270,7 +270,9 @@ namespace Gpu {
 		rsmi_status_t (*rsmi_dev_memory_usage_get)(uint32_t, rsmi_memory_type_t, uint64_t*);
 		rsmi_status_t (*rsmi_dev_pci_throughput_get)(uint32_t, uint64_t*, uint64_t*, uint64_t*);
 
-		uint32_t version_major = 0;
+		//? True when the loaded library uses the v6+ rsmi_frequencies_t layout
+		//? (has_deep_sleep + 33 frequencies), shared by ROCm 6.x, 7.x and later majors.
+		bool abi_v6 = false;
 
 		//? Data
 		void* rsmi_dl_handle;
@@ -1564,18 +1566,54 @@ namespace Gpu {
 			//? Dynamic loading & linking
 		#if !defined(RSMI_STATIC)
 
-			//? Try possible library paths and names for librocm_smi64.so
-			const array libRocAlts = {
-				"/opt/rocm/lib/librocm_smi64.so",
-				"librocm_smi64.so",
-				"librocm_smi64.so.5", // fedora
-				"librocm_smi64.so.1.0", // debian
-				"librocm_smi64.so.6",
-				"librocm_smi64.so.7" // rocm 7 support / Ubuntu 26.04
+			//? Try possible library paths and names for librocm_smi64.so.
+			//? Instead of enumerating one soname per release (which silently breaks on every
+			//? new major, e.g. 8/9/10), scan the ROCm library directories for versioned
+			//? sonames and prefer the highest; the explicit fallbacks cover distro packages
+			//? installed outside $ROCM_PATH.
+			std::vector<std::string> lib_roc_alts;
+
+			auto soname_major = [](std::string_view suffix) {
+				unsigned long major = 0;
+				for (const char c : suffix) {
+					if (c < '0' || c > '9') break;
+					major = major * 10 + static_cast<unsigned long>(c - '0');
+				}
+				return major;
 			};
 
-			for (const auto& l : libRocAlts) {
-				rsmi_dl_handle = dlopen(l, RTLD_LAZY);
+			auto scan_rocm_lib_dir = [&](const fs::path& dir) {
+				std::error_code ec;
+				if (not fs::is_directory(dir, ec)) return;
+				std::vector<std::string> sonames;
+				for (const auto& entry : fs::directory_iterator(dir, ec)) {
+					const auto fname = entry.path().filename().string();
+					if (fname.starts_with("librocm_smi64.so.")) sonames.emplace_back(fname);
+				}
+				std::stable_sort(sonames.begin(), sonames.end(), [&](const auto& a, const auto& b) {
+					return soname_major(a) > soname_major(b);
+				});
+				for (const auto& s : sonames) lib_roc_alts.emplace_back((dir / s).string());
+			};
+
+			if (const char* rocm_path = std::getenv("ROCM_PATH"); rocm_path != nullptr)
+				scan_rocm_lib_dir(fs::path(rocm_path) / "lib");
+			scan_rocm_lib_dir("/opt/rocm/lib");
+
+			lib_roc_alts.insert(lib_roc_alts.end(), {
+				"/opt/rocm/lib/librocm_smi64.so",
+				"librocm_smi64.so",
+				"librocm_smi64.so.10", // rocm 10.x
+				"librocm_smi64.so.9",
+				"librocm_smi64.so.8",
+				"librocm_smi64.so.7", // rocm 7 support / Ubuntu 26.04
+				"librocm_smi64.so.6",
+				"librocm_smi64.so.5", // fedora
+				"librocm_smi64.so.1.0", // debian
+			});
+
+			for (const auto& l : lib_roc_alts) {
+				rsmi_dl_handle = dlopen(l.c_str(), RTLD_LAZY);
 				if (rsmi_dl_handle != nullptr) {
 					break;
 				}
@@ -1630,32 +1668,36 @@ namespace Gpu {
 				return false;
 			}
 
-			// Two distinct real-world libraries report version.major == 1:
-			//   - ROCm 7.2 ships the v6 ABI (see upstream PR #1566).
-			//   - Debian/Ubuntu's librocm-smi64 is built from 5.x sources but
-			//     rocm_smi64Config.h reports version 1.0.0, so the ABI is v5.
-			// Probe a 6.x-only symbol to disambiguate instead of guessing.
-			uint32_t effective_major = version.major;
-			if (version.major == 1) {
-				bool has_v6_symbol = (dlsym(rsmi_dl_handle, "rsmi_dev_activity_metric_get") != nullptr);
-				(void)dlerror(); // clear error state from the probe
-				effective_major = has_v6_symbol ? 6 : 5;
-				Logger::warning("ROCm SMI: library reports version 1.x; assuming {}.x ABI based on symbol probe",
-					has_v6_symbol ? "6" : "5");
-			}
+			//? ABI detection is symbol-based, not version-based, because rsmi_version_get is
+			//? unreliable while the v6 struct layout has been stable across every release
+			//? since 6.x (and is expected to remain so for future majors, incl. 10.x):
+			//?   - ROCm 6.0.0/6.0.2 tarballs report version 7.0.0.0 via rsmi_version_get.
+			//?   - ROCm 7.2 ships the v6 ABI (see upstream PR #1566).
+			//?   - Debian/Ubuntu's librocm-smi64 reports 1.0.0 but is built from 5.x
+			//?     sources, i.e. the v5 ABI.
+			//? rsmi_dev_activity_metric_get was introduced in 6.x and is present in all
+			//? later majors, so probing it identifies the ABI for any library version.
+			const bool has_v6_symbol = (dlsym(rsmi_dl_handle, "rsmi_dev_activity_metric_get") != nullptr);
+			(void)dlerror(); // clear error state from the probe
 
-			if (effective_major == 5) {
-				if ((rsmi_dev_gpu_clk_freq_get_v5 = (decltype(rsmi_dev_gpu_clk_freq_get_v5))load_rsmi_sym("rsmi_dev_gpu_clk_freq_get")) == nullptr)
-					return false;
-			// In the release tarballs of rocm 6.0.0 and 6.0.2 the version queried with rsmi_version_get is 7.0.0.0
-			} else if (effective_major == 6 || effective_major == 7) {
+			if (has_v6_symbol) {
 				if ((rsmi_dev_gpu_clk_freq_get_v6 = (decltype(rsmi_dev_gpu_clk_freq_get_v6))load_rsmi_sym("rsmi_dev_gpu_clk_freq_get")) == nullptr)
 					return false;
+				abi_v6 = true;
+				if (version.major >= 8) // e.g. a future ROCm 10.x: assume v6-compatible layout
+					Logger::info("ROCm SMI: library reports version {}.x; assuming v6 ABI based on symbol probe", version.major);
+			} else if (version.major == 5 || version.major == 1) {
+				//? v5 ABI; version 1.x is the Debian/Ubuntu package built from 5.x sources
+				if ((rsmi_dev_gpu_clk_freq_get_v5 = (decltype(rsmi_dev_gpu_clk_freq_get_v5))load_rsmi_sym("rsmi_dev_gpu_clk_freq_get")) == nullptr)
+					return false;
+				abi_v6 = false;
+				if (version.major != 5)
+					Logger::warning("ROCm SMI: library reports version {}.x; using v5 ABI based on symbol probe", version.major);
 			} else {
-				Logger::warning("ROCm SMI: Dynamic loading only supported for version 5 and 6");
+				Logger::warning("ROCm SMI: Unsupported library version {}.x (v6 ABI symbols not found), AMD GPUs will not be detected",
+					version.major);
 				return false;
 			}
-			version_major = effective_major;
 		#endif
 
 			//? Device count
@@ -1751,7 +1793,7 @@ namespace Gpu {
 				// RSMI_STATUS_SUCCESS from rsmi_dev_gpu_clk_freq_get but leave frequencies.current
 				// uninitialized, which crashes when used as an array index. Bound-check before indexing.
 				if (gpus_slice[i].supported_functions.gpu_clock) {
-					if (version_major == 5) {
+					if (not abi_v6) {
 						rsmi_frequencies_t_v5 frequencies{};
 						result = rsmi_dev_gpu_clk_freq_get_v5(i, RSMI_CLK_TYPE_SYS, &frequencies);
 						if (result != RSMI_STATUS_SUCCESS) {
@@ -1763,7 +1805,7 @@ namespace Gpu {
 							if constexpr(is_init) gpus_slice[i].supported_functions.gpu_clock = false;
 						} else gpus_slice[i].gpu_clock_speed = (long long)frequencies.frequency[frequencies.current]/1000000; // Hz to MHz
 					}
-					else if (version_major == 6 || version_major == 7) {
+					else {
 						rsmi_frequencies_t_v6 frequencies{};
 						result = rsmi_dev_gpu_clk_freq_get_v6(i, RSMI_CLK_TYPE_SYS, &frequencies);
 						if (result != RSMI_STATUS_SUCCESS) {
@@ -1778,7 +1820,7 @@ namespace Gpu {
 				}
 
 				if (gpus_slice[i].supported_functions.mem_clock) {
-					if (version_major == 5) {
+					if (not abi_v6) {
 						rsmi_frequencies_t_v5 frequencies{};
 						result = rsmi_dev_gpu_clk_freq_get_v5(i, RSMI_CLK_TYPE_MEM, &frequencies);
 						if (result != RSMI_STATUS_SUCCESS) {
@@ -1790,7 +1832,7 @@ namespace Gpu {
 							if constexpr(is_init) gpus_slice[i].supported_functions.mem_clock = false;
 						} else gpus_slice[i].mem_clock_speed = (long long)frequencies.frequency[frequencies.current]/1000000; // Hz to MHz
 					}
-					else if (version_major == 6 || version_major == 7) {
+					else {
 						rsmi_frequencies_t_v6 frequencies{};
 						result = rsmi_dev_gpu_clk_freq_get_v6(i, RSMI_CLK_TYPE_MEM, &frequencies);
 						if (result != RSMI_STATUS_SUCCESS) {
